@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import random
 import re
 import time
@@ -35,6 +36,7 @@ import unicodedata
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
+import aiohttp
 import aiosqlite
 import discord
 from discord import app_commands
@@ -291,11 +293,13 @@ class StatsLeaderboardCog(commands.Cog):
         self._refresh_loop.start()
         self._flush_loop.start()
         self._live_loop.start()
+        self._website_sync_loop.start()
 
     async def cog_unload(self) -> None:
         self._refresh_loop.cancel()
         self._flush_loop.cancel()
         self._live_loop.cancel()
+        self._website_sync_loop.cancel()
         await self._flush_open_sessions()
         for event in self._stop_events.values():
             event.set()
@@ -327,6 +331,79 @@ class StatsLeaderboardCog(commands.Cog):
     @_live_loop.before_loop
     async def _before_live_loop(self) -> None:
         await self.bot.wait_until_ready()
+
+    @tasks.loop(seconds=1)
+    async def _website_sync_loop(self) -> None:
+        await self._sync_website_player_stats()
+
+    @_website_sync_loop.before_loop
+    async def _before_website_sync_loop(self) -> None:
+        await self.bot.wait_until_ready()
+
+    async def _sync_website_player_stats(self) -> None:
+        site_url = (os.getenv("ASCEND_SITE_URL") or "").strip().rstrip("/")
+        secret = (os.getenv("BOT_WEBHOOK_SECRET") or os.getenv("ASCEND_BOT_WEBHOOK_SECRET") or "").strip()
+        if not site_url or not secret:
+            return
+        try:
+            rows = await _fetchall(
+                """
+                SELECT pl.guild_id, pl.server_id, pl.discord_id, pl.gamer_tag,
+                       gs.name AS server_name,
+                       COALESCE(ps.playtime_seconds, 0) AS playtime_seconds,
+                       ps.online_since_ms, ps.last_seen_ms
+                  FROM player_links AS pl
+                  LEFT JOIN game_servers AS gs
+                    ON gs.guild_id=pl.guild_id AND gs.server_id=pl.server_id
+                  LEFT JOIN stats_playtime_sessions AS ps
+                    ON ps.guild_id=pl.guild_id AND ps.server_id=pl.server_id
+                   AND LOWER(TRIM(ps.gamertag))=LOWER(TRIM(pl.gamer_tag))
+                """
+            )
+        except Exception:
+            log.exception("[Ascend sync] Could not load linked player playtime.")
+            return
+        if not rows:
+            return
+
+        now_ms = int(time.time() * 1000)
+        timeout = aiohttp.ClientTimeout(total=12)
+        headers = {"x-ascend-secret": secret}
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
+            for row in rows:
+                base_seconds = max(0, int(row["playtime_seconds"] or 0))
+                last_seen = int(row["last_seen_ms"] or 0)
+                online_since = row["online_since_ms"]
+                online = (
+                    online_since is not None
+                    and last_seen > 0
+                    and now_ms - last_seen <= ONLINE_STALE_SECONDS * 1000
+                )
+                playtime_seconds = base_seconds
+                if online and online_since is not None:
+                    playtime_seconds += max(0, (now_ms - int(online_since)) // 1000)
+                payload = {
+                    "discordId": str(row["discord_id"]),
+                    "serverId": str(row["server_id"]),
+                    "serverName": str(row["server_name"] or "Ascend 3X"),
+                    "gameName": str(row["gamer_tag"]),
+                    "playtimeSeconds": int(playtime_seconds),
+                    "online": bool(online),
+                }
+                try:
+                    async with session.post(
+                        f"{site_url}/api/bot/player-stats",
+                        json=payload,
+                    ) as response:
+                        if response.status >= 400:
+                            body = (await response.text())[:200]
+                            log.warning(
+                                "[Ascend sync] Player stats sync returned HTTP %s: %s",
+                                response.status,
+                                body,
+                            )
+                except Exception as exc:
+                    log.warning("[Ascend sync] Could not sync player stats: %s", exc)
 
     async def _refresh_listeners(self) -> None:
         try:
