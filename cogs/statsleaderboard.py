@@ -103,6 +103,8 @@ def _name_key(value: Any) -> str:
     normalized = unicodedata.normalize("NFKC", str(value or ""))
     normalized = normalized.replace("\u200b", "").replace("\ufeff", "")
     normalized = re.sub(r"^\s*\[[^\]\r\n]{1,24}\]\s*", "", normalized)
+    # Rust Console RCON names may append the platform after the gamertag.
+    normalized = re.sub(r"\s*\[(?:PS4|PS5|XBOX(?:ONE|SERIES)?|PLAYSTATION)\]\s*$", "", normalized, flags=re.IGNORECASE)
     return "".join(char.casefold() for char in normalized if char.isalnum())
 
 
@@ -346,34 +348,44 @@ class StatsLeaderboardCog(commands.Cog):
         if not site_url or not secret:
             return
         try:
-            rows = await _fetchall(
+            links = await _fetchall(
                 """
                 SELECT pl.guild_id, pl.server_id, pl.discord_id, pl.gamer_tag,
-                       gs.name AS server_name,
-                       COALESCE(ps.playtime_seconds, 0) AS playtime_seconds,
-                       ps.online_since_ms, ps.last_seen_ms
+                       gs.name AS server_name
                   FROM player_links AS pl
                   LEFT JOIN game_servers AS gs
                     ON gs.guild_id=pl.guild_id AND gs.server_id=pl.server_id
-                  LEFT JOIN stats_playtime_sessions AS ps
-                    ON ps.guild_id=pl.guild_id AND ps.server_id=pl.server_id
-                   AND LOWER(TRIM(ps.gamertag))=LOWER(TRIM(pl.gamer_tag))
+                """
+            )
+            sessions = await _fetchall(
+                """
+                SELECT guild_id, server_id, gamertag, playtime_seconds,
+                       online_since_ms, last_seen_ms
+                  FROM stats_playtime_sessions
                 """
             )
         except Exception:
             log.exception("[Ascend sync] Could not load linked player playtime.")
             return
-        if not rows:
+        if not links:
             return
 
+        # Match using the same normalized player-name key as the Rust tracker.
+        # This handles case, spaces, punctuation, and platform prefixes such as [PS5].
+        session_index = {
+            (int(row["guild_id"]), str(row["server_id"]), _name_key(row["gamertag"])): row
+            for row in sessions
+        }
         now_ms = int(time.time() * 1000)
         timeout = aiohttp.ClientTimeout(total=12)
         headers = {"x-ascend-secret": secret}
         async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
-            for row in rows:
-                base_seconds = max(0, int(row["playtime_seconds"] or 0))
-                last_seen = int(row["last_seen_ms"] or 0)
-                online_since = row["online_since_ms"]
+            for link in links:
+                key = (int(link["guild_id"]), str(link["server_id"]), _name_key(link["gamer_tag"]))
+                row = session_index.get(key)
+                base_seconds = max(0, int(row["playtime_seconds"] or 0)) if row else 0
+                last_seen = int(row["last_seen_ms"] or 0) if row else 0
+                online_since = row["online_since_ms"] if row else None
                 online = (
                     online_since is not None
                     and last_seen > 0
@@ -383,10 +395,10 @@ class StatsLeaderboardCog(commands.Cog):
                 if online and online_since is not None:
                     playtime_seconds += max(0, (now_ms - int(online_since)) // 1000)
                 payload = {
-                    "discordId": str(row["discord_id"]),
-                    "serverId": str(row["server_id"]),
-                    "serverName": str(row["server_name"] or "Ascend 3X"),
-                    "gameName": str(row["gamer_tag"]),
+                    "discordId": str(link["discord_id"]),
+                    "serverId": str(link["server_id"]),
+                    "serverName": str(link["server_name"] or "Ascend 3X"),
+                    "gameName": str(link["gamer_tag"]),
                     "playtimeSeconds": int(playtime_seconds),
                     "online": bool(online),
                 }
@@ -780,17 +792,20 @@ class StatsLeaderboardCog(commands.Cog):
         server_id: str,
         player: str,
     ) -> str:
-        row = await _fetchone(
+        rows = await _fetchall(
             """
             SELECT gamer_tag
               FROM player_links
              WHERE guild_id=? AND server_id=?
-               AND LOWER(TRIM(gamer_tag))=LOWER(TRIM(?))
-             LIMIT 1
             """,
-            (guild_id, server_id, player),
+            (guild_id, server_id),
         )
-        return str(row["gamer_tag"]).strip() if row else player.strip()
+        player_key = _name_key(player)
+        for row in rows:
+            linked_name = str(row["gamer_tag"] or "").strip()
+            if linked_name and _name_key(linked_name) == player_key:
+                return linked_name
+        return player.strip()
 
     async def _record_activity(
         self,
