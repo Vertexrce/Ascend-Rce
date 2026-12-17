@@ -1,4 +1,4 @@
-# bot.py — Vandal Bot (SINGLE-SERVER RCON + stable guild sync + settings_cache)
+# bot.py — Ascend Bot (SINGLE-SERVER RCON + stable guild sync + settings_cache)
 # Requires: discord.py 2.x, python-dotenv, aiosqlite
 # Project expects:
 # - db.py with DB_PATH
