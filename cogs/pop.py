@@ -80,7 +80,7 @@ class PopulationState:
         self.last_data_time: float = 0.0
 
 
-# ── RCON parsing (identical logic to Vandal bot) ──────────────────────────────
+# ── RCON parsing (identical logic to Ascend bot) ──────────────────────────────
 
 USERS_LINE_RE = re.compile(r"^(\d+)\s*users?", re.IGNORECASE)
 
@@ -289,7 +289,7 @@ def _parse_text_status(text: str, s: PopulationState) -> bool:
     return matched
 
 
-# ── WebSocket URL candidates (mirrors Vandal bot) ─────────────────────────────
+# ── WebSocket URL candidates (mirrors Ascend bot) ─────────────────────────────
 
 def _url_candidates(host: str, port: int, password: str) -> List[str]:
     pw = quote(password, safe="")

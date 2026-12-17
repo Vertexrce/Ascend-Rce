@@ -106,7 +106,7 @@ async def _sync_ascend_link(
     console: str = "",
     unlink: bool = False,
 ) -> None:
-    """Sync this verified Vandal RCE link to the Ascend 3X website."""
+    """Sync this verified Ascend RCE link to the Ascend 3X website."""
     site_url = os.getenv("ASCEND_SITE_URL", "").strip().rstrip("/")
     # Ascend's website server.js validates BOT_WEBHOOK_SECRET. Keep the
     # ASCEND_BOT_WEBHOOK_SECRET name as a backwards-compatible fallback.
@@ -144,7 +144,7 @@ async def _sync_ascend_link(
                 else:
                     print(f"[Ascend sync] Successfully synced Discord user {discord_id} to Ascend 3X.")
     except Exception as exc:
-        # A website outage must not prevent a player's Vandal RCE link/unlink action.
+        # A website outage must not prevent a player's Ascend RCE link/unlink action.
         print(f"[Ascend sync] Could not reach website: {exc}")
 
 

@@ -1,5 +1,5 @@
 # cogs/dar.py
-# Dial A Ride for the Vandal RCE bot.
+# Rides vehicle delivery for the Ascend RCE bot.
 # Requires a server with external WebRCON command support. Nitrado RCE mode
 # intentionally refuses automatic spawning because it cannot issue live RCON.
 from __future__ import annotations
@@ -22,7 +22,7 @@ from db import DB_PATH
 from helpers.rcon import is_nitrado_rce_mode, NITRADO_RCE_MESSAGE
 from cogs.game_servers import send_rcon_command
 
-log = logging.getLogger("VandalDAR")
+log = logging.getLogger("AscendRides")
 
 TRIGGER = "d11_quick_chat_orders_slot_5"  # "Let's go!"
 REQUEST_TIMEOUT = 20
@@ -69,7 +69,7 @@ def _quote(value: str) -> str:
 
 
 class DarCog(commands.Cog):
-    dar = app_commands.Group(name="dar", description="Dial A Ride settings")
+    rides = app_commands.Group(name="rides", description="Vehicle rides settings")
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -97,9 +97,13 @@ class DarCog(commands.Cog):
                     cooldown_minutes INTEGER NOT NULL DEFAULT 60,
                     spawn_radius REAL NOT NULL DEFAULT 6,
                     vehicles TEXT NOT NULL DEFAULT '{}',
+                    log_channel_id TEXT NOT NULL DEFAULT '',
                     PRIMARY KEY (guild_id, server_id)
                 )
             """)
+            columns = {row[1] for row in await (await db.execute("PRAGMA table_info(dar_config)")).fetchall()}
+            if "log_channel_id" not in columns:
+                await db.execute("ALTER TABLE dar_config ADD COLUMN log_channel_id TEXT NOT NULL DEFAULT ''")
             await db.commit()
         self.bot.loop.create_task(self._start_listeners())
 
@@ -111,7 +115,7 @@ class DarCog(commands.Cog):
     async def _start_listeners(self):
         await self.bot.wait_until_ready()
         if is_nitrado_rce_mode():
-            log.warning("DAR listeners disabled: %s", NITRADO_RCE_MESSAGE)
+            log.warning("Rides listeners disabled: %s", NITRADO_RCE_MESSAGE)
             return
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute("SELECT DISTINCT server_id,rcon_host,rcon_port,rcon_password FROM game_servers")
@@ -131,7 +135,7 @@ class DarCog(commands.Cog):
         try:
             import websockets
         except ImportError:
-            log.error("DAR needs the websockets package.")
+            log.error("Rides needs the websockets package.")
             return
         pw = quote(password, safe="")
         urls = [
@@ -155,11 +159,11 @@ class DarCog(commands.Cog):
                             try:
                                 self._process_event(server_id, json.loads(raw))
                             except Exception:
-                                log.exception("DAR event parse error")
+                                log.exception("Rides event parse error")
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
-                    log.debug("DAR listener connection failed (%s): %s", server_id, exc)
+                    log.debug("Rides listener connection failed (%s): %s", server_id, exc)
                 if connected:
                     break
             await asyncio.sleep(30)
@@ -210,7 +214,7 @@ class DarCog(commands.Cog):
     async def _get_config(self, guild_id: int, server_id: str):
         async with aiosqlite.connect(DB_PATH) as db:
             cur = await db.execute(
-                "SELECT enabled,cooldown_minutes,spawn_radius,vehicles FROM dar_config WHERE guild_id=? AND server_id=?",
+                "SELECT enabled,cooldown_minutes,spawn_radius,vehicles,log_channel_id FROM dar_config WHERE guild_id=? AND server_id=?",
                 (guild_id, server_id),
             )
             row = await cur.fetchone()
@@ -225,18 +229,20 @@ class DarCog(commands.Cog):
             "cooldown": max(0, min(MAX_COOLDOWN_MINUTES, int(row[1]))) if row else 60,
             "radius": max(4.0, min(30.0, float(row[2]))) if row else 6.0,
             "vehicles": {key: saved.get(key, True) is not False for key, _ in VEHICLES},
+            "log_channel_id": str(row[4] or "") if row and len(row) > 4 else "",
         }
 
     async def _save_config(self, guild_id: int, server_id: str, cfg: dict):
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute("""
-                INSERT INTO dar_config(guild_id,server_id,enabled,cooldown_minutes,spawn_radius,vehicles)
-                VALUES(?,?,?,?,?,?)
+                INSERT INTO dar_config(guild_id,server_id,enabled,cooldown_minutes,spawn_radius,vehicles,log_channel_id)
+                VALUES(?,?,?,?,?,?,?)
                 ON CONFLICT(guild_id,server_id) DO UPDATE SET
                 enabled=excluded.enabled,cooldown_minutes=excluded.cooldown_minutes,
-                spawn_radius=excluded.spawn_radius,vehicles=excluded.vehicles
+                spawn_radius=excluded.spawn_radius,vehicles=excluded.vehicles,
+                log_channel_id=excluded.log_channel_id
             """, (guild_id, server_id, int(cfg["enabled"]), int(cfg["cooldown"]),
-                  float(cfg["radius"]), json.dumps(cfg["vehicles"])))
+                  float(cfg["radius"]), json.dumps(cfg["vehicles"]), str(cfg.get("log_channel_id") or "")))
             await db.commit()
 
     async def _send(self, server: dict, command: str):
@@ -246,20 +252,64 @@ class DarCog(commands.Cog):
                                        server["rcon_password"], command, timeout=15)
 
     async def _say(self, server: dict, message: str):
-        # Rust chat supports rich text; pad to keep the notification visible in chat.
+        # Rust chat supports rich text. Keep the [RIDES] tag purple and render
+        # the message body in the same bright green success style as the
+        # game's "Let's Go" notification. Padding keeps it visible in chat.
+        message = re.sub(
+            r'^(<b><color=#b266ff>\[RIDES\]</color></b>)\s*(.*)$',
+            r'\1 <color=#00FF00>\2</color>',
+            message,
+            flags=re.DOTALL,
+        )
         msg = ("\n" * 12) + message
         try:
             await self._send(server, f'say "<b>{_quote(msg)}</b>"')
         except Exception:
-            log.debug("Unable to send DAR in-game message", exc_info=True)
+            log.debug("Unable to send Rides in-game message", exc_info=True)
+
+    async def _server_by_name(self, guild_id: int, server_name: str):
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute(
+                "SELECT server_id FROM game_servers WHERE guild_id=? AND name=? LIMIT 1",
+                (guild_id, server_name),
+            )
+            row = await cur.fetchone()
+        return str(row[0]) if row else None
+
+    async def _grid_for_position(self, server: dict, position):
+        """Convert world coordinates to a Rust map grid when serverinfo exposes map size."""
+        x, _y, z = position
+        try:
+            info = str(await self._send(server, "serverinfo") or "")
+            match = re.search(r"(?:world\s*size|worldsize|map\s*size)\s*[:=]\s*(\d{3,6})", info, re.I)
+            if not match:
+                return f"Grid unavailable (X {x:.1f}, Z {z:.1f})"
+            map_size = float(match.group(1))
+            cell_size = 150.0
+            columns = max(1, int(math.ceil(map_size / cell_size)))
+            col = max(0, min(columns - 1, int((x + map_size / 2) // cell_size)))
+            row = max(0, min(columns - 1, int((z + map_size / 2) // cell_size)))
+            letters = ""
+            n = col
+            while True:
+                letters = chr(65 + (n % 26)) + letters
+                n = n // 26 - 1
+                if n < 0:
+                    break
+            return f"{letters}{row + 1}"
+        except Exception:
+            return f"Grid unavailable (X {x:.1f}, Z {z:.1f})"
 
     async def _log(self, guild_id: int, server_name: str, title: str, description: str):
         guild = self.bot.get_guild(guild_id)
         if not guild:
             return
-        embed = discord.Embed(title=f"DAR — {title}", description=description, color=0xFF0000)
+        embed = discord.Embed(title=f"RIDES — {title}", description=description, color=0x57C785)
         embed.timestamp = discord.utils.utcnow()
-        channel = guild.system_channel
+        cfg = await self._get_config(guild_id, str((await self._server_by_name(guild_id, server_name)) or ""))
+        channel_id = cfg.get("log_channel_id") if cfg else ""
+        channel = guild.get_channel(int(channel_id)) if channel_id and str(channel_id).isdigit() else None
+        channel = channel or guild.system_channel
         if channel:
             try:
                 await channel.send(embed=embed)
@@ -273,19 +323,19 @@ class DarCog(commands.Cog):
         guild_id = int(server["guild_id"])
         cfg = await self._get_config(guild_id, server_id)
         if not cfg["enabled"]:
-            await self._say(server, "<b><color=#ff3333>[DAR]</color></b> Dial A Ride is currently disabled.")
+            await self._say(server, "<b><color=#b266ff>[RIDES]</color></b> Rides is currently disabled.")
             return
         choices = [(key, label) for key, label in VEHICLES if cfg["vehicles"].get(key)]
         if not choices:
-            await self._say(server, "[DAR] No vehicles are currently available.")
+            await self._say(server, "<b><color=#b266ff>[RIDES]</color></b> No vehicles are currently available.")
             return
         key = (server_id, _norm(player))
         existing = self.pending.get(key)
         if existing and existing["expires"] > time.time():
-            await self._say(server, f"[DAR] {player}, choose one of the vehicles already listed.")
+            await self._say(server, f"<b><color=#b266ff>[RIDES]</color></b> {player}, choose one of the vehicles already listed.")
             return
-        available = []
         now = time.time()
+        cooldowns = {}
         async with aiosqlite.connect(DB_PATH) as db:
             for shortname, label in choices:
                 cur = await db.execute(
@@ -294,20 +344,20 @@ class DarCog(commands.Cog):
                 )
                 row = await cur.fetchone()
                 last = float(row[0]) if row else 0.0
-                remain = last + cfg["cooldown"] * 60 - now
-                if remain <= 0:
-                    available.append((shortname, label))
-        if not available:
-            await self._say(server, "[DAR] You are on cooldown for all available vehicles.")
-            return
-        prompt = " | ".join(
-            f"{label} ({vehicle_label})"
-            for label, qc, shortname in GAME_BINDS
-            for vehicle_label in [VEHICLE_LABEL[shortname]]
-            if any(v == shortname for v, _ in available)
-        )
-        self.pending[key] = {"expires": now + REQUEST_TIMEOUT, "vehicles": [v for v, _ in available]}
-        await self._say(server, f"[DAR] Choose a ride: {prompt}")
+                cooldowns[shortname] = max(0, last + cfg["cooldown"] * 60 - now)
+        prompt_parts = []
+        for label, qc, shortname in GAME_BINDS:
+            if shortname not in {v for v, _ in choices}:
+                continue
+            remain = cooldowns.get(shortname, 0)
+            if remain > 0:
+                mins, secs = divmod(int(remain), 60)
+                prompt_parts.append(f"{label} ({VEHICLE_LABEL[shortname]} — cooldown {mins}m {secs}s)")
+            else:
+                prompt_parts.append(f"{label} ({VEHICLE_LABEL[shortname]} — ready)")
+        prompt = " | ".join(prompt_parts)
+        self.pending[key] = {"expires": now + REQUEST_TIMEOUT, "vehicles": [v for v, _ in choices]}
+        await self._say(server, f"<b><color=#b266ff>[RIDES]</color></b> Choose a ride: {prompt}")
         await self._log(guild_id, server["name"], "Prompt Sent",
                         f"Vehicle choices announced for **{player}** on **{server['name']}**.")
 
@@ -321,7 +371,6 @@ class DarCog(commands.Cog):
             return
         if shortname not in request["vehicles"]:
             return
-        self.pending.pop(key, None)
         server = await self._server(server_id)
         if not server:
             return
@@ -337,8 +386,10 @@ class DarCog(commands.Cog):
         last_used = float(cooldown_row[0]) if cooldown_row else 0.0
         remaining = last_used + cfg["cooldown"] * 60 - time.time()
         if remaining > 0:
-            await self._say(server, f"[DAR] {label} is on cooldown.")
+            mins, secs = divmod(int(remaining), 60)
+            await self._say(server, f"<b><color=#b266ff>[RIDES]</color></b> {label} is on cooldown for {mins}m {secs}s. Choose another listed ride if available.")
             return
+        self.pending.pop(key, None)
         try:
             position_raw = await self._send(server, f'printpos "{_quote(player)}"')
             position = _coords(position_raw)
@@ -353,9 +404,12 @@ class DarCog(commands.Cog):
             result = str(await self._send(server, spawn_cmd) or "")
             if re.search(r"error|failed|unknown|invalid|exception|not found", result, re.I):
                 raise RuntimeError(result[:250] or "Vehicle spawn command failed.")
-            fuel_cmd = f'inventory.giveto "{_quote(player)}" lowgradefuel 150'
-            fuel_result = str(await self._send(server, fuel_cmd) or "")
-            fuel_failed = bool(re.search(r"error|failed|unknown|invalid|exception|not found|no player", fuel_result, re.I))
+            fuel_amount = 0 if shortname == "testridablehorse" else 150
+            fuel_failed = False
+            if fuel_amount:
+                fuel_cmd = f'inventory.giveto "{_quote(player)}" lowgradefuel {fuel_amount}'
+                fuel_result = str(await self._send(server, fuel_cmd) or "")
+                fuel_failed = bool(re.search(r"error|failed|unknown|invalid|exception|not found|no player", fuel_result, re.I))
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(
                     """INSERT INTO dar_cooldowns(server_id,player_key,vehicle,used_at)
@@ -364,12 +418,14 @@ class DarCog(commands.Cog):
                     (server_id, _norm(player), shortname, time.time()),
                 )
                 await db.commit()
-            await self._say(server, f"[DAR] {label} spawned near {player}. " +
-                            ("Fuel reward could not be granted." if fuel_failed else "You received 150 low-grade fuel."))
+            grid = await self._grid_for_position(server, position)
+            reward_text = ("Low-grade fuel reward could not be granted." if fuel_failed
+                           else (f"You received {fuel_amount} low-grade fuel." if fuel_amount else "No low-grade fuel is awarded for horse rides."))
+            await self._say(server, f"<b><color=#b266ff>[RIDES]</color></b> {label} spawned for {player} at {grid}. {reward_text}")
             await self._log(guild_id, server["name"], "Vehicle Spawned",
-                            f"**{player}** received **{label}** on **{server['name']}**.")
+                            f"**In-game user:** {player}\n**Vehicle:** {label}\n**Grid:** {grid}\n**Server:** {server['name']}\n**Low-grade fuel:** {fuel_amount if not fuel_failed else 'Delivery failed'}.")
         except Exception as exc:
-            await self._say(server, f"[DAR] Vehicle spawn failed for {player}: {str(exc)[:180]}")
+            await self._say(server, f"<b><color=#b266ff>[RIDES]</color></b> Vehicle spawn failed for {player}: {str(exc)[:180]}")
             await self._log(guild_id, server["name"], "Spawn Failed",
                             f"Could not spawn **{label}** for **{player}** on **{server['name']}**.\nReason: `{str(exc)[:500]}`")
 
@@ -378,7 +434,7 @@ class DarCog(commands.Cog):
         return [app_commands.Choice(name=r["name"][:100], value=r["server_id"])
                 for r in rows if current.casefold() in r["name"].casefold()][:25]
 
-    @dar.command(name="config", description="Open the Dial A Ride configuration panel")
+    @rides.command(name="config", description="Open the Rides configuration panel")
     @app_commands.describe(server="Registered game server")
     async def dar_config(self, inter: discord.Interaction, server: str):
         if not inter.guild or not isinstance(inter.user, discord.Member) or not inter.user.guild_permissions.administrator:
@@ -396,17 +452,38 @@ class DarCog(commands.Cog):
     async def dar_config_autocomplete(self, inter: discord.Interaction, current: str):
         return await self._server_choices(inter, current)
 
+    @rides.command(name="logs", description="Set the Discord channel for Rides activity logs")
+    @app_commands.describe(server="Registered game server", channel="Discord text channel for Rides logs")
+    async def rides_logs(self, inter: discord.Interaction, server: str, channel: discord.TextChannel):
+        if not inter.guild or not isinstance(inter.user, discord.Member) or not inter.user.guild_permissions.administrator:
+            await inter.response.send_message("Administrator permission required.", ephemeral=True)
+            return
+        selected = next((r for r in await self._server_rows(inter.guild_id) if r["server_id"] == server), None)
+        if not selected:
+            await inter.response.send_message("Server not found. Add it with `/game-server add` first.", ephemeral=True)
+            return
+        cfg = await self._get_config(inter.guild_id, server)
+        cfg["log_channel_id"] = str(channel.id)
+        await self._save_config(inter.guild_id, server, cfg)
+        await inter.response.send_message(f"Rides logs for **{selected['name']}** will be posted in {channel.mention}.", ephemeral=True)
+
+    @rides_logs.autocomplete("server")
+    async def rides_logs_autocomplete(self, inter: discord.Interaction, current: str):
+        return await self._server_choices(inter, current)
+
     async def _show_panel(self, inter, server_id: str, server_name: str, edit: bool):
         cfg = await self._get_config(inter.guild_id, server_id)
         count = sum(cfg["vehicles"].values())
+        logs_label = f"<#{cfg['log_channel_id']}>" if cfg.get("log_channel_id") else "System channel"
         embed = discord.Embed(
-            title=f"Dial A Ride — {'ENABLED' if cfg['enabled'] else 'DISABLED'}",
+            title=f"Rides — {'ENABLED' if cfg['enabled'] else 'DISABLED'}",
             description=(f"**Server:** {server_name}\n"
                          f"**Service:** {'ONLINE' if cfg['enabled'] and count else 'OFFLINE'}\n"
                          f"**Enabled vehicles:** {count}/{len(VEHICLES)}\n"
                          f"**Cooldown:** {cfg['cooldown']} minutes per player and vehicle\n"
-                         f"**Spawn distance:** {cfg['radius']}m"),
-            color=0xFF0000,
+                         f"**Spawn distance:** {cfg['radius']}m\n"
+                         f"**Logs channel:** {logs_label}"),
+            color=0x57C785,
         )
         for shortname, label in VEHICLES:
             embed.add_field(name=label, value="Enabled" if cfg["vehicles"][shortname] else "Disabled", inline=True)
@@ -439,7 +516,7 @@ class DarConfigView(discord.ui.View):
             button.callback = toggle
             self.add_item(button)
 
-        master = discord.ui.Button(label="Disable DAR" if cfg["enabled"] else "Enable DAR",
+        master = discord.ui.Button(label="Disable Rides" if cfg["enabled"] else "Enable Rides",
                                    style=discord.ButtonStyle.danger if cfg["enabled"] else discord.ButtonStyle.success, row=2)
         async def toggle_master(inter):
             if not await self._authorized(inter): return
@@ -468,7 +545,7 @@ class DarConfigView(discord.ui.View):
 
     async def _authorized(self, inter):
         if inter.user.id != self.owner_id and not (isinstance(inter.user, discord.Member) and inter.user.guild_permissions.administrator):
-            await inter.response.send_message("You cannot edit this DAR panel.", ephemeral=True)
+            await inter.response.send_message("You cannot edit this Rides panel.", ephemeral=True)
             return False
         return True
 
@@ -477,7 +554,7 @@ class DarConfigView(discord.ui.View):
         await self.cog._show_panel(inter, self.server_id, self.server_name, edit=True)
 
 
-class DarSettingsModal(discord.ui.Modal, title="DAR Timer & Distance"):
+class DarSettingsModal(discord.ui.Modal, title="Rides Timer & Distance"):
     cooldown = discord.ui.TextInput(label="Cooldown in minutes (0-10080)", default="60", max_length=5)
     radius = discord.ui.TextInput(label="Spawn distance in meters (4-30)", default="6", max_length=5)
 
@@ -489,7 +566,7 @@ class DarSettingsModal(discord.ui.Modal, title="DAR Timer & Distance"):
 
     async def on_submit(self, inter: discord.Interaction):
         if inter.user.id != self.parent_view.owner_id and not (isinstance(inter.user, discord.Member) and inter.user.guild_permissions.administrator):
-            await inter.response.send_message("You cannot edit this DAR panel.", ephemeral=True)
+            await inter.response.send_message("You cannot edit this Rides panel.", ephemeral=True)
             return
         try:
             cooldown = int(str(self.cooldown.value))
