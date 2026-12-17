@@ -169,7 +169,7 @@ async def deliver_item(bot: commands.Bot, gid: int, sid: str, uid: int, order_id
     if not rcon:
         return (False, 'No compatible command connection is available for this server. Your purchase remains pending.')
     try:
-        await rcon.send_command(f"inventory.giveto {tag} {order['shortname']} {int(order['amount'])}", timeout=8.0)
+        await rcon.send_command(f"inventory.giveto \"{tag}\" {order['shortname']} {int(order['amount'])}", timeout=8.0)
         async with db_connect() as db:
             await db.execute('DELETE FROM eco_orders WHERE id=?', (order_id,))
             await db.commit()
@@ -300,7 +300,10 @@ class CartView(discord.ui.View):
         summary.add_field(name='Balance', value=f'{old:,} → {new:,} {self.currency_name}', inline=False)
         for child in self.children:
             child.disabled = True
-        await inter.edit_original_response(embed=summary, view=None)
+        await inter.edit_original_response(
+            embed=summary,
+            view=DeliverNowView(self.cog, self.gid, self.sid, self.uid, int(cur.lastrowid)),
+        )
 
 class CategorySelect(discord.ui.Select):
 
@@ -357,9 +360,73 @@ class EconomyCog(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        self._quickchat_delivering: set[tuple[int, str, int]] = set()
 
     async def cog_load(self):
         await init_db()
+        from helpers.rcon import register_console_listener
+        register_console_listener(self._on_console_message)
+
+    async def cog_unload(self):
+        from helpers.rcon import unregister_console_listener
+        unregister_console_listener(self._on_console_message)
+
+    async def _on_console_message(self, guild_id: str, server_id: str, message: str):
+        """Deliver a linked player's pending shop orders on the D11 'Here, take this' prompt."""
+        try:
+            raw = str(message or '').strip()
+            payloads = [raw]
+            try:
+                parsed = __import__('json').loads(raw)
+                if isinstance(parsed, dict):
+                    payloads.extend([str(parsed.get('Message') or parsed.get('message') or ''),
+                                     str(parsed.get('Username') or parsed.get('username') or '')])
+                    player = str(parsed.get('Username') or parsed.get('username') or parsed.get('DisplayName') or '').strip()
+                else:
+                    player = ''
+            except (ValueError, TypeError):
+                player = ''
+            joined = ' '.join(payloads).casefold()
+            if 'd11_quick_chat_orders_slot_6' not in joined and 'here, take this' not in joined and 'here take this' not in joined:
+                return
+            if not player:
+                # Common RCON chat relay format: 'PlayerName: d11_quick_chat_orders_slot_6'.
+                before = raw.split(':', 1)[0].strip() if ':' in raw else ''
+                player = before if before and len(before) <= 64 else ''
+            if not player:
+                return
+            links = await all_(
+                'SELECT guild_id,server_id,discord_id FROM player_links WHERE guild_id=? AND server_id=? AND LOWER(gamer_tag)=LOWER(?)',
+                (int(guild_id), str(server_id), player),
+            )
+            for link in links:
+                key = (int(link['guild_id']), str(link['server_id']), int(link['discord_id']))
+                if key in self._quickchat_delivering:
+                    continue
+                self._quickchat_delivering.add(key)
+                try:
+                    orders = await all_(
+                        'SELECT id FROM eco_orders WHERE guild_id=? AND server_id=? AND user_id=? ORDER BY id', key
+                    )
+                    delivered = []
+                    for order in orders:
+                        ok, result = await deliver_item(
+                            self.bot, key[0], key[1], key[2], int(order['id'])
+                        )
+                        if ok:
+                            delivered.append(result)
+                    if delivered:
+                        guild = self.bot.get_guild(key[0])
+                        member = guild.get_member(key[2]) if guild else None
+                        if member:
+                            try:
+                                await member.send('Your pending shop items were delivered:\n' + '\n'.join(delivered))
+                            except discord.Forbidden:
+                                pass
+                finally:
+                    self._quickchat_delivering.discard(key)
+        except Exception:
+            log.exception('Economy QuickChat delivery listener failed')
 
     @app_commands.command(name='balance', description='Check your points on a selected game server')
     @app_commands.describe(server='Choose the game server', target='Optional player')
@@ -630,9 +697,32 @@ class EconomyCog(commands.Cog):
             await db.commit()
         await inter.response.send_message(f'{role.mention} can now use the economy admin commands.')
 
+    @app_commands.command(name='admin-shop-enable', description='Enable the shop for a selected game server')
+    @app_commands.autocomplete(server=server_autocomplete)
+    async def admin_shop_enable(self, inter: discord.Interaction, server: str):
+        if not await admin_allowed(inter):
+            return await inter.response.send_message('Admin role required.', ephemeral=True)
+        async with db_connect() as db:
+            await db.execute("INSERT INTO economy_server_settings(guild_id,server_id,key,value) VALUES(?,?, 'shop_enabled','1') ON CONFLICT(guild_id,server_id,key) DO UPDATE SET value='1'", (inter.guild.id, server))
+            await db.commit()
+        await inter.response.send_message(f"Shop enabled for **{await server_name(inter.guild.id, server)}**.")
+
+    @app_commands.command(name='admin-shop-disable', description='Disable the shop for a selected game server')
+    @app_commands.autocomplete(server=server_autocomplete)
+    async def admin_shop_disable(self, inter: discord.Interaction, server: str):
+        if not await admin_allowed(inter):
+            return await inter.response.send_message('Admin role required.', ephemeral=True)
+        async with db_connect() as db:
+            await db.execute("INSERT INTO economy_server_settings(guild_id,server_id,key,value) VALUES(?,?, 'shop_enabled','0') ON CONFLICT(guild_id,server_id,key) DO UPDATE SET value='0'", (inter.guild.id, server))
+            await db.commit()
+        await inter.response.send_message(f"Shop disabled for **{await server_name(inter.guild.id, server)}**.")
+
     @app_commands.command(name='shop', description='Open the shop for a selected game server')
     @app_commands.autocomplete(server=server_autocomplete)
     async def shop(self, inter: discord.Interaction, server: str):
+        setting = await one("SELECT value FROM economy_server_settings WHERE guild_id=? AND server_id=? AND key='shop_enabled'", (inter.guild.id, server))
+        if setting and str(setting['value']).strip().lower() in {'0', 'false', 'off', 'disabled'}:
+            return await inter.response.send_message("This server's shop is currently disabled.", ephemeral=True)
         cats = await all_('SELECT * FROM eco_categories WHERE guild_id=? AND server_id=? AND parent_id IS NULL ORDER BY name', (inter.guild.id, server))
         if not cats:
             return await inter.response.send_message("This server's shop has no categories yet.")
@@ -674,31 +764,12 @@ class EconomyCog(commands.Cog):
 
     @commands.Cog.listener('on_rcon_chat')
     async def on_rcon_chat(self, *args, **kwargs):
-        try:
-            raw = ' '.join((str(x) for x in args if isinstance(x, str)))
-            trigger = str(kwargs.get('trigger') or kwargs.get('command') or kwargs.get('message') or kwargs.get('msg') or raw).casefold()
-            if 'd11_quick_chat_orders_slot_6' not in trigger and 'here, take this' not in trigger and ('here take this' not in trigger):
-                return
-            player = kwargs.get('player') or kwargs.get('gamertag') or kwargs.get('name')
-            if not player and ':' in raw:
-                player = raw.split(':', 1)[0].strip()
-            if not player:
-                return
-            links = await all_('SELECT guild_id,server_id,discord_id FROM player_links WHERE LOWER(gamer_tag)=LOWER(?)', (str(player).strip(),))
-            for link in links:
-                orders = await all_('SELECT id FROM eco_orders WHERE guild_id=? AND server_id=? AND user_id=? ORDER BY id', (int(link['guild_id']), str(link['server_id']), int(link['discord_id'])))
-                for order in orders:
-                    ok, msg = await deliver_item(self.bot, int(link['guild_id']), str(link['server_id']), int(link['discord_id']), int(order['id']))
-                    if ok:
-                        guild = self.bot.get_guild(int(link['guild_id']))
-                        member = guild.get_member(int(link['discord_id'])) if guild else None
-                        if member:
-                            try:
-                                await member.send(msg)
-                            except discord.Forbidden:
-                                pass
-        except Exception:
-            log.exception('Economy quick-chat delivery listener failed')
+        # Kept for integrations that dispatch this legacy event.
+        raw = ' '.join(str(x) for x in args if isinstance(x, str))
+        guild_id = kwargs.get('guild_id')
+        server_id = kwargs.get('server_id')
+        if guild_id and server_id:
+            await self._on_console_message(str(guild_id), str(server_id), raw)
 
     @app_commands.command(name='set-daily', description='Set daily reward amount for a server (admin role)')
     @app_commands.autocomplete(server=server_autocomplete)
