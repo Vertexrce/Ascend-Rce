@@ -3999,6 +3999,23 @@ async def _run_test_loot_koth(
     try:
         loot_secs = duration
 
+        # Match the normal loot-start flow: clear wooden double barricades
+        # whenever the staff test-loot sequence begins too.
+        try:
+            cleanup_result = await KothRconHelper.send_command(
+                server_data,
+                'entity.deleteentity barricade.cover.wood_double 200',
+                2
+            )
+            logger.log(f"[Koth Test Loot] entity.deleteentity barricade.cover.wood_double 200 -> {cleanup_result}")
+            if not cleanup_result.get('success'):
+                logger.error(
+                    f"[Koth Test Loot] Failed to run barricade cleanup command: "
+                    f"{cleanup_result.get('error', 'Unknown RCON error')}"
+                )
+        except Exception as _be:
+            logger.error(f"[Koth Test Loot] Failed to run barricade cleanup command: {_be}")
+
         try:
             await KothRconHelper.announce(
                 server_data,
