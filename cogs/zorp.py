@@ -119,7 +119,12 @@ def _quickchat_action(value: str) -> Optional[str]:
 
 
 def _extract_quickchat_event(data: dict) -> tuple[Optional[str], Optional[str]]:
-    """Extract player and quick-chat action from differing RCE event shapes."""
+    """Extract player/action from RCE Generic and JSON-wrapped Chat events.
+
+    RCE emits the same quick-chat twice on some server builds:
+    1) Type=Generic with ``[CHAT SERVER] player : d11_quick_chat_...``
+    2) Type=Chat with Message containing a JSON-encoded chat object.
+    """
     player_keys = {
         "username", "displayname", "playername", "player", "sender",
         "from", "steamname", "name",
@@ -131,14 +136,21 @@ def _extract_quickchat_event(data: dict) -> tuple[Optional[str], Optional[str]]:
 
     player: Optional[str] = None
     candidates: list[str] = []
+    visited: set[int] = set()
 
-    def walk(value: object, parent_key: str = "") -> None:
+    def walk(value: object) -> None:
         nonlocal player
+        if isinstance(value, (dict, list, tuple)):
+            identity = id(value)
+            if identity in visited:
+                return
+            visited.add(identity)
+
         if isinstance(value, dict):
             for key, child in value.items():
                 normalized_key = re.sub(r"[^a-z]", "", str(key).casefold())
-                if isinstance(child, (str, int, float)):
-                    scalar = str(child).strip()
+                if isinstance(child, str):
+                    scalar = child.strip().rstrip("\x00").strip()
                     if normalized_key in player_keys and scalar and not player:
                         player = scalar
                     if normalized_key in message_keys or normalized_key in {
@@ -146,25 +158,50 @@ def _extract_quickchat_event(data: dict) -> tuple[Optional[str], Optional[str]]:
                     }:
                         if scalar:
                             candidates.append(scalar)
-                    # RCE sometimes puts the event ID directly in an arbitrary
-                    # scalar property rather than under Message.
+                    # Message is frequently a JSON document encoded as text.
+                    # Decode it so Username and the actual quick-chat ID become
+                    # normal fields instead of remaining hidden in one string.
+                    if scalar[:1] in ("{", "["):
+                        try:
+                            decoded = json.loads(scalar)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            decoded = None
+                        if isinstance(decoded, (dict, list)):
+                            walk(decoded)
                     if "d11_quick_chat" in scalar.casefold() or "can i build" in scalar.casefold():
                         candidates.append(scalar)
+                    # Generic RCE event format: [CHAT SERVER] player : quickchat-id
+                    generic_match = re.search(
+                        r"\[CHAT\s+SERVER\]\s*(.{1,80}?)\s*:\s*(d11[_ ]quick[_ ]chat[^\s\x00]*)",
+                        scalar,
+                        re.IGNORECASE,
+                    )
+                    if generic_match:
+                        if not player:
+                            player = generic_match.group(1).strip()
+                        candidates.append(generic_match.group(2).strip())
                 elif isinstance(child, (dict, list, tuple)):
-                    walk(child, normalized_key)
+                    walk(child)
         elif isinstance(value, (list, tuple)):
             for child in value:
-                walk(child, parent_key)
+                walk(child)
         elif isinstance(value, str) and value.strip():
-            candidates.append(value.strip())
+            scalar = value.strip().rstrip("\x00").strip()
+            candidates.append(scalar)
+            if scalar[:1] in ("{", "["):
+                try:
+                    decoded = json.loads(scalar)
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    decoded = None
+                if isinstance(decoded, (dict, list)):
+                    walk(decoded)
 
     walk(data)
 
-    # Also inspect the complete serialized payload; this catches nested
-    # escaped JSON and prefixes such as "QuickChat: <internal-id>".
+    # Also inspect serialized content for IDs wrapped in other RCE fields.
     try:
         candidates.append(json.dumps(data, ensure_ascii=False))
-    except Exception:
+    except (TypeError, ValueError):
         pass
 
     action = None
@@ -173,11 +210,11 @@ def _extract_quickchat_event(data: dict) -> tuple[Optional[str], Optional[str]]:
         if action:
             break
 
-    # Some server builds put the player name in the chat text itself.
+    # A few server builds use a plain "player : quick-chat" text format.
     if not player:
         for candidate in candidates:
             match = re.search(
-                r"(?:^|[\\[<(])([^\\]()>:]{1,64})(?:\\]|[)>])?\\s*[:>]\\s*"
+                r"(?:^|[\[<(])([^\]()>:\x00]{1,64})(?:\]|[)>])?\s*:\s*"
                 r"(?:d11[_ ]quick[_ ]chat|can i build around here)",
                 candidate,
                 re.IGNORECASE,
@@ -186,6 +223,8 @@ def _extract_quickchat_event(data: dict) -> tuple[Optional[str], Optional[str]]:
                 player = match.group(1).strip()
                 break
 
+    if player and player.casefold() in {"server", "unknown", "console"}:
+        player = None
     return (player, action)
 
 
