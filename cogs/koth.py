@@ -3785,8 +3785,27 @@ async def _stop_execute_command(interaction: discord.Interaction, guild_data: di
         fresh_server.setdefault('kothEvents', {})[event_name] = fresh_event
         await set_guild_data(guild_id, fresh_guild_data, False)
 
+        # Force-stop cleanup: remove wooden double barricades whenever an admin
+        # stops an active KOTH event, including while loot time is running.
+        server_data['guildId'] = guild_id
         try:
-            server_data['guildId'] = guild_id
+            cleanup_result = await KothRconHelper.send_command(
+                server_data,
+                'entity.deleteentity barricade.cover.wood_double 200',
+                2
+            )
+            logger.log(
+                f"[Koth Stop] entity.deleteentity barricade.cover.wood_double 200 -> {cleanup_result}"
+            )
+            if not cleanup_result.get('success'):
+                logger.error(
+                    f"[Koth Stop] Barricade cleanup command failed: "
+                    f"{cleanup_result.get('error', 'Unknown RCON error')}"
+                )
+        except Exception as _be:
+            logger.error(f"[Koth Stop] Failed to run barricade cleanup command: {_be}")
+
+        try:
             await KothRconHelper.announce(server_data, '<color=yellow><b><size=40>[KOTH]</size></b></color> <size=35>The Koth event has been stopped by an admin!</size>')
         except Exception as e:
             logger.error(f"[Koth Stop] Error sending RCON announcement: {e}")
