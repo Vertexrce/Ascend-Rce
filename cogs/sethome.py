@@ -897,55 +897,80 @@ class SetHomeCog(commands.Cog):
             log.exception("[SetHome] Could not register in-game quick-chat listener")
 
     async def _handle_console_message(self, guild_id: str, server_id: str, message: str) -> None:
-        """Handle the in-game quick-chat home shortcut on the matching server."""
-        raw = str(message or "")
-        trigger = "d11_quick_chat_combat_slot_1"
+        'Handle the in-game quick-chat home shortcut on the matching server.'
+        raw = str(message or '')
+        trigger = 'd11_quick_chat_combat_slot_1'
         if trigger.casefold() not in raw.casefold():
             return
 
-        # RCE log formats vary; accept quoted names and common Chat: name: text lines.
+        # RCE console lines vary. Extract a likely name, but verify it against
+        # the actual live team members before using it for the teleport.
         player = None
-        quoted = re.search(r'"([^"\r\n]{1,64})".*?' + re.escape(trigger), raw, re.I)
-        if quoted:
-            player = quoted.group(1).strip()
+        match = re.search(r"(?:chat|say)\s*:\s*[\"']?([^:\r\n\"']{1,64})[\"']?\s*:\s*.*?" + re.escape(trigger), raw, re.I)
+        if match:
+            player = match.group(1).strip()
         if not player:
-            match = re.search(
-                r'''(?:chat|say)\s*:\s*["']?([^:\r\n"']{1,64})["']?\s*:\s*.*?'''
-                + re.escape(trigger), raw, re.I
-            )
-            if match:
-                player = match.group(1).strip()
-        if not player:
-            return
+            quoted = re.search(r'"([^"\r\n]{1,64})".*?' + re.escape(trigger), raw, re.I)
+            if quoted:
+                player = quoted.group(1).strip()
 
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 db.row_factory = aiosqlite.Row
                 cur = await db.execute(
-                    "SELECT * FROM game_servers WHERE server_id=? AND CAST(guild_id AS TEXT)=? LIMIT 1",
+                    'SELECT * FROM game_servers WHERE server_id=? AND CAST(guild_id AS TEXT)=? LIMIT 1',
                     (str(server_id), str(guild_id)),
                 )
                 row = await cur.fetchone()
             if not row:
                 return
             cfg = await get_home_config(DB_PATH, int(guild_id), str(server_id))
-            if not cfg["enabled"]:
+            if not cfg['enabled']:
                 return
-            team = await _get_live_team(row, player)
-            if not team:
-                await _rcon_raw(row, f'say "{player}, you must be in an in-game team to use team home."')
+
+            # Use the same authoritative teaminfoall parser as /tphome and
+            # /teamview. Match the actual member name in the complete RCE event
+            # before relying on the less reliable parsed player field.
+            team_raw = await _rcon_raw(row, 'teaminfoall')
+            teams = _parse_team_info_all(team_raw or '')
+            team = None
+            canonical_player = None
+            for candidate_team in teams:
+                for member in candidate_team.get('members', []):
+                    if re.search(r'(?<![A-Za-z0-9])' + re.escape(member) + r'(?![A-Za-z0-9])', raw, re.I):
+                        team = candidate_team
+                        canonical_player = member
+                        break
+                if team:
+                    break
+
+            if not team and player:
+                team = _find_team_for_player(teams, player)
+                if team:
+                    canonical_player = next(
+                        (m for m in team.get('members', []) if _team_player_key(m) == _team_player_key(player)),
+                        player,
+                    )
+
+            if not team or not canonical_player:
+                display_player = player or 'Player'
+                await _rcon_raw(row, f'say "{display_player}, you must be in an in-game team to use team home."')
+                log.warning('[SetHome] Quick-chat team lookup failed; parsed_player=%r event=%r', player, raw[:500])
                 return
+
             home = await get_clan_home(DB_PATH, int(guild_id), str(server_id), _team_home_key(team))
             if not home:
-                await _rcon_raw(row, f'say "{player}, your team has not set a home yet."')
+                await _rcon_raw(row, f'say "{canonical_player}, your team has not set a home yet."')
                 return
-            ok = await _teleport_player(row, player, float(home["x"]), float(home["y"]), float(home["z"]))
+
+            ok = await _teleport_player(row, canonical_player, float(home['x']), float(home['y']), float(home['z']))
             if ok:
-                await _rcon_raw(row, f'say "{player} was teleported to your team home."')
-                log.info("[SetHome] In-game quick-chat teleported %s for team %s on %s",
-                         player, team.get("id"), server_id)
+                await _rcon_raw(row, f'say "{canonical_player} was teleported to your team home."')
+                log.info('[SetHome] In-game quick-chat teleported %s for team %s on %s', canonical_player, team.get('id'), server_id)
+            else:
+                log.error('[SetHome] Quick-chat found team %s for %s but teleport commands failed', team.get('id'), canonical_player)
         except Exception:
-            log.exception("[SetHome] In-game quick-chat home teleport failed")
+            log.exception('[SetHome] In-game quick-chat home teleport failed')
 
     # ── /home group ────────────────────────────────────────────────────────────
 
