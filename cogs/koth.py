@@ -35,7 +35,7 @@ from db import DB_PATH as _GS_DB_PATH
 # ---------------------------------------------------------------------------
 KOTH_EVENT_NAME       = 'koth'
 KOTH_LOOT_TIME_SECONDS = 240   # 4 minutes loot time
-KOTH_COUNTDOWN_SECONDS = 900   # 15 minutes countdown
+KOTH_COUNTDOWN_SECONDS = 300   # 5 minutes countdown
 MIN_GATES             = 1      # Fewest gates an admin can configure
 MAX_GATES             = 16     # Most gates an admin can configure
 DEFAULT_GATES         = 4      # Default gate count if not specified at setup
@@ -2760,6 +2760,22 @@ async def _start_loot_time_system(guild: discord.Guild, server_data: dict, koth_
         server_data['guildId'] = str(guild.id)
         loot_secs = KOTH_LOOT_TIME_SECONDS
 
+        # Run the requested RCON cleanup command immediately when loot time starts.
+        try:
+            cleanup_result = await KothRconHelper.send_command(
+                server_data,
+                'entity.deleteentity barricade.cover.wood_double 200',
+                2
+            )
+            logger.log(f"[Koth Loot] entity.deleteentity barricade.cover.wood_double 200 -> {cleanup_result}")
+            if not cleanup_result.get('success'):
+                logger.error(
+                    f"[Koth Loot] Failed to run barricade cleanup command: "
+                    f"{cleanup_result.get('error', 'Unknown RCON error')}"
+                )
+        except Exception as _be:
+            logger.error(f"[Koth Loot] Failed to run barricade cleanup command: {_be}")
+
         # ── Phase 1: TP to middle + loot-start announcement ──────────────────
         if middle_coordinates:
             try:
@@ -2794,13 +2810,6 @@ async def _start_loot_time_system(guild: discord.Guild, server_data: dict, koth_
                 )
             except Exception:
                 pass
-
-        # Destroy all wooden barricades so the loot room is fully accessible
-        try:
-            await KothRconHelper.destroy_entities(server_data, 'barricade.cover.wood_double')
-            logger.log("[Koth Loot] barricade.cover.wood_double entities destroyed")
-        except Exception as _be:
-            logger.error(f"[Koth Loot] Failed to destroy barricades: {_be}")
 
         # Brief pause so players finish loading before we announce start
         await asyncio.sleep(5)
