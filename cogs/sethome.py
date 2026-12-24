@@ -897,80 +897,59 @@ class SetHomeCog(commands.Cog):
             log.exception("[SetHome] Could not register in-game quick-chat listener")
 
     async def _handle_console_message(self, guild_id: str, server_id: str, message: str) -> None:
-        'Handle the in-game quick-chat home shortcut on the matching server.'
-        raw = str(message or '')
-        trigger = 'd11_quick_chat_combat_slot_1'
+        """Handle the in-game quick-chat home shortcut on the matching server."""
+        raw = str(message or "")
+        trigger = "d11_quick_chat_combat_slot_1"
         if trigger.casefold() not in raw.casefold():
             return
 
-        # RCE console lines vary. Extract a likely name, but verify it against
-        # the actual live team members before using it for the teleport.
+        # RCE log formats vary; accept quoted names and common Chat: name: text lines.
         player = None
-        match = re.search(r"(?:chat|say)\s*:\s*[\"']?([^:\r\n\"']{1,64})[\"']?\s*:\s*.*?" + re.escape(trigger), raw, re.I)
-        if match:
-            player = match.group(1).strip()
+        quoted = re.search(r'"([^"\r\n]{1,64})".*?' + re.escape(trigger), raw, re.I)
+        if quoted:
+            player = quoted.group(1).strip()
         if not player:
-            quoted = re.search(r'"([^"\r\n]{1,64})".*?' + re.escape(trigger), raw, re.I)
-            if quoted:
-                player = quoted.group(1).strip()
+            match = re.search(
+                r'''(?:chat|say)\s*:\s*["']?([^:\r\n"']{1,64})["']?\s*:\s*.*?'''
+                + re.escape(trigger), raw, re.I
+            )
+            if match:
+                player = match.group(1).strip()
+        if not player:
+            return
 
         try:
             async with aiosqlite.connect(DB_PATH) as db:
                 db.row_factory = aiosqlite.Row
                 cur = await db.execute(
-                    'SELECT * FROM game_servers WHERE server_id=? AND CAST(guild_id AS TEXT)=? LIMIT 1',
+                    "SELECT * FROM game_servers WHERE server_id=? AND CAST(guild_id AS TEXT)=? LIMIT 1",
                     (str(server_id), str(guild_id)),
                 )
                 row = await cur.fetchone()
             if not row:
                 return
             cfg = await get_home_config(DB_PATH, int(guild_id), str(server_id))
-            if not cfg['enabled']:
+            if not cfg["enabled"]:
                 return
-
-            # Use the same authoritative teaminfoall parser as /tphome and
-            # /teamview. Match the actual member name in the complete RCE event
-            # before relying on the less reliable parsed player field.
-            team_raw = await _rcon_raw(row, 'teaminfoall')
-            teams = _parse_team_info_all(team_raw or '')
-            team = None
-            canonical_player = None
-            for candidate_team in teams:
-                for member in candidate_team.get('members', []):
-                    if re.search(r'(?<![A-Za-z0-9])' + re.escape(member) + r'(?![A-Za-z0-9])', raw, re.I):
-                        team = candidate_team
-                        canonical_player = member
-                        break
-                if team:
-                    break
-
-            if not team and player:
-                team = _find_team_for_player(teams, player)
-                if team:
-                    canonical_player = next(
-                        (m for m in team.get('members', []) if _team_player_key(m) == _team_player_key(player)),
-                        player,
-                    )
-
-            if not team or not canonical_player:
-                display_player = player or 'Player'
-                await _rcon_raw(row, f'say "{display_player}, you must be in an in-game team to use team home."')
-                log.warning('[SetHome] Quick-chat team lookup failed; parsed_player=%r event=%r', player, raw[:500])
+            team = await _get_live_team(row, player)
+            if not team:
+                await _rcon_raw(row, f'say "{player}, you must be in an in-game team to use team home."')
                 return
-
             home = await get_clan_home(DB_PATH, int(guild_id), str(server_id), _team_home_key(team))
             if not home:
-                await _rcon_raw(row, f'say "{canonical_player}, your team has not set a home yet."')
+                await _rcon_raw(row, f'say "{player}, your team has not set a home yet."')
                 return
-
-            ok = await _teleport_player(row, canonical_player, float(home['x']), float(home['y']), float(home['z']))
+            ok = await _teleport_player(row, player, float(home["x"]), float(home["y"]), float(home["z"]))
             if ok:
-                await _rcon_raw(row, f'say "{canonical_player} was teleported to your team home."')
-                log.info('[SetHome] In-game quick-chat teleported %s for team %s on %s', canonical_player, team.get('id'), server_id)
-            else:
-                log.error('[SetHome] Quick-chat found team %s for %s but teleport commands failed', team.get('id'), canonical_player)
+                # Keep the brackets in the normal chat color; color only the word "home" orange.
+                await _rcon_raw(
+                    row,
+                    f'say "[<color=#FFA500>home</color>] {player} has Teleported Home."',
+                )
+                log.info("[SetHome] In-game quick-chat teleported %s for team %s on %s",
+                         player, team.get("id"), server_id)
         except Exception:
-            log.exception('[SetHome] In-game quick-chat home teleport failed')
+            log.exception("[SetHome] In-game quick-chat home teleport failed")
 
     # ── /home group ────────────────────────────────────────────────────────────
 
@@ -1354,7 +1333,9 @@ class SetHomeCog(commands.Cog):
                     )
 
         # ── Step 1: Show confirm button ───────────────────────────────────────
-        countdown_secs = max(standstill_secs, 15) if standstill_secs > 0 else 15
+        # The Discord countdown follows the configured standstill duration exactly.
+        # If standstill is disabled, do not add an arbitrary 15-second delay.
+        countdown_secs = max(0, int(standstill_secs))
 
         dest_str = f"`{coords['x']:.1f}, {coords['y']:.1f}, {coords['z']:.1f}`"
         confirm_embed = discord.Embed(
@@ -1362,7 +1343,11 @@ class SetHomeCog(commands.Cog):
             description=(
                 f"You are about to teleport to **{team_label}**'s home on **{server}**.\n\n"
                 f"**Destination:** {dest_str}\n\n"
-                f"Press **Teleport Home** to begin a **{countdown_secs}s** countdown."
+                + (
+                    f"Press **Teleport Home** to begin a **{countdown_secs}s** countdown."
+                    if countdown_secs > 0
+                    else "Press **Teleport Home** to teleport immediately (standstill check is disabled)."
+                )
                 + ("\n⚠️ You must **stand still** — moving will cancel the teleport." if standstill_secs > 0 else "")
             ),
             color=RAZE_COLOR,
@@ -1415,13 +1400,20 @@ class SetHomeCog(commands.Cog):
             e.add_field(name="Destination", value=dest_str, inline=False)
             return e
 
-        remaining = countdown_secs
-        await msg.edit(embed=_countdown_embed(remaining), view=None)
+        if countdown_secs > 0:
+            remaining = countdown_secs
+            await msg.edit(embed=_countdown_embed(remaining), view=None)
 
-        while remaining > 0:
-            await asyncio.sleep(1)
-            remaining -= 1
-            await msg.edit(embed=_countdown_embed(remaining))
+            while remaining > 0:
+                await asyncio.sleep(1)
+                remaining -= 1
+                await msg.edit(embed=_countdown_embed(remaining))
+        else:
+            await msg.edit(embed=discord.Embed(
+                title="🏠 Teleporting Home…",
+                description=f"Teleporting to **{team_label}**'s home on **{server}**…",
+                color=RAZE_COLOR,
+            ), view=None)
 
         # ── Step 4: Standstill check ──────────────────────────────────────────
         if standstill_secs > 0 and pos_before is not None:
@@ -1465,6 +1457,11 @@ class SetHomeCog(commands.Cog):
 
         # ── Step 6: Record cooldown & show success ────────────────────────────
         await record_tp_time(DB_PATH, inter.guild.id, server_id, inter.user.id)
+        # Announce the successful teleport in game; only "home" is orange.
+        await _rcon_raw(
+            row,
+            f'say "[<color=#FFA500>home</color>] {gamertag} has Teleported Home."',
+        )
 
         result = discord.Embed(title="✅ Teleported Home!", color=0x00FFFF)
         result.description = f"You've been teleported to **{team_label}**'s home on **{server}**."
