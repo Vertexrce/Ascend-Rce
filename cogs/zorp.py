@@ -64,8 +64,8 @@ DEFAULT_BUBBLE_SIZE  = 50
 OFFLINE_GRACE_DEFAULT = 0            # seconds before zone turns red (0 = immediate)
 
 # ── Quick-chat IDs ─────────────────────────────────────────────────────────────
-QUICKCHAT_TRIGGER = "d11_quick_chat_questions_slot_1"   # "Can I build around here?"
-QUICKCHAT_YES     = "d11_quick_chat_responses_slot_0"   # "Yes"
+QUICKCHAT_TRIGGER = "d11_quick_chat_responses_slot_0"   # User-confirmed ID for "Can I build around here?"
+QUICKCHAT_YES     = ""  # Match visible Yes text / explicit yes aliases; slot_0 is the Zorp trigger.
 QUICKCHAT_GOODBYE = "d11_quick_chat_responses_slot_6"   # "Goodbye"
 
 TRIGGER_PROMPT_COOLDOWN = 10  # seconds before the same player can trigger the prompt again
@@ -89,17 +89,21 @@ def _quickchat_action(value: str) -> Optional[str]:
 
     # RCE versions differ: some send the exact internal ID, some wrap it in
     # JSON/prefix text, and others send the localized quick-chat phrase.
+    # The server's actual ID for "Can I build around here?" is
+    # d11_quick_chat_responses_slot_0 (confirmed by the server owner).
+    # Keep the older questions_slot_1 ID as a backwards-compatible trigger alias.
     if (
-        re.search(r"d11[_ ]quick[_ ]chat[_ ]questions?[_ ]slot[_ ]1\b", raw)
+        re.search(r"d11[_ ]quick[_ ]chat[_ ]responses?[_ ]slot[_ ]0\b", raw)
+        or re.search(r"d11[_ ]quick[_ ]chat[_ ]questions?[_ ]slot[_ ]1\b", raw)
         or re.search(r"d11[_ ]quick[_ ]chat[_ ]question[_ ]slot[_ ]1\b", raw)
         or "can i build around here" in phrase
         or "can i build here" in phrase
     ):
         return "trigger"
 
+    # Do not treat responses_slot_0 as confirmation: it starts the Zorp request.
     if (
-        re.search(r"d11[_ ]quick[_ ]chat[_ ]responses?[_ ]slot[_ ]0\b", raw)
-        or re.search(r"d11[_ ]quick[_ ]chat[_ ]yes\b", raw)
+        re.search(r"d11[_ ]quick[_ ]chat[_ ]yes\b", raw)
         or phrase in {"yes", "yeah", "yep"}
     ):
         return "yes"
