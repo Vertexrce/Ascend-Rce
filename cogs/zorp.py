@@ -87,24 +87,103 @@ def _quickchat_action(value: str) -> Optional[str]:
     raw = (value or "").strip().casefold()
     phrase = _normalize_game_phrase(value)
 
-    # Some RCE versions send the internal quick-chat ID, while others send
-    # the visible localized text. Accept both forms.
-    if raw in {
-        QUICKCHAT_TRIGGER.casefold(),
-        "d11_quick_chat_question_slot_1",
-    } or phrase in {
-        "can i build around here",
-        "can i build here",
-    }:
+    # RCE versions differ: some send the exact internal ID, some wrap it in
+    # JSON/prefix text, and others send the localized quick-chat phrase.
+    if (
+        re.search(r"d11[_ ]quick[_ ]chat[_ ]questions?[_ ]slot[_ ]1\b", raw)
+        or re.search(r"d11[_ ]quick[_ ]chat[_ ]question[_ ]slot[_ ]1\b", raw)
+        or "can i build around here" in phrase
+        or "can i build here" in phrase
+    ):
         return "trigger"
 
-    if raw == QUICKCHAT_YES.casefold() or phrase in {"yes", "yeah", "yep"}:
+    if (
+        re.search(r"d11[_ ]quick[_ ]chat[_ ]responses?[_ ]slot[_ ]0\b", raw)
+        or re.search(r"d11[_ ]quick[_ ]chat[_ ]yes\b", raw)
+        or phrase in {"yes", "yeah", "yep"}
+    ):
         return "yes"
 
-    if raw == QUICKCHAT_GOODBYE.casefold() or phrase in {"goodbye", "good bye"}:
+    if (
+        re.search(r"d11[_ ]quick[_ ]chat[_ ]responses?[_ ]slot[_ ]6\b", raw)
+        or re.search(r"d11[_ ]quick[_ ]chat[_ ]goodbye\b", raw)
+        or phrase in {"goodbye", "good bye"}
+    ):
         return "goodbye"
 
     return None
+
+
+def _extract_quickchat_event(data: dict) -> tuple[Optional[str], Optional[str]]:
+    """Extract player and quick-chat action from differing RCE event shapes."""
+    player_keys = {
+        "username", "displayname", "playername", "player", "sender",
+        "from", "steamname", "name",
+    }
+    message_keys = {
+        "message", "quickchat", "quickchatid", "quick_chat",
+        "quick_chat_id", "text", "content", "command",
+    }
+
+    player: Optional[str] = None
+    candidates: list[str] = []
+
+    def walk(value: object, parent_key: str = "") -> None:
+        nonlocal player
+        if isinstance(value, dict):
+            for key, child in value.items():
+                normalized_key = re.sub(r"[^a-z]", "", str(key).casefold())
+                if isinstance(child, (str, int, float)):
+                    scalar = str(child).strip()
+                    if normalized_key in player_keys and scalar and not player:
+                        player = scalar
+                    if normalized_key in message_keys or normalized_key in {
+                        "type", "event", "eventtype", "quickchattype",
+                    }:
+                        if scalar:
+                            candidates.append(scalar)
+                    # RCE sometimes puts the event ID directly in an arbitrary
+                    # scalar property rather than under Message.
+                    if "d11_quick_chat" in scalar.casefold() or "can i build" in scalar.casefold():
+                        candidates.append(scalar)
+                elif isinstance(child, (dict, list, tuple)):
+                    walk(child, normalized_key)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                walk(child, parent_key)
+        elif isinstance(value, str) and value.strip():
+            candidates.append(value.strip())
+
+    walk(data)
+
+    # Also inspect the complete serialized payload; this catches nested
+    # escaped JSON and prefixes such as "QuickChat: <internal-id>".
+    try:
+        candidates.append(json.dumps(data, ensure_ascii=False))
+    except Exception:
+        pass
+
+    action = None
+    for candidate in candidates:
+        action = _quickchat_action(candidate)
+        if action:
+            break
+
+    # Some server builds put the player name in the chat text itself.
+    if not player:
+        for candidate in candidates:
+            match = re.search(
+                r"(?:^|[\\[<(])([^\\]()>:]{1,64})(?:\\]|[)>])?\\s*[:>]\\s*"
+                r"(?:d11[_ ]quick[_ ]chat|can i build around here)",
+                candidate,
+                re.IGNORECASE,
+            )
+            if match:
+                player = match.group(1).strip()
+                break
+
+    return (player, action)
+
 
 EMBED_OK   = 0x57F287
 EMBED_ERR  = 0xED4245
@@ -901,43 +980,14 @@ class ZorpCog(commands.Cog):
                                     data = _json.loads(raw)
                                     print(f"[DEBUG RCON RaidGuard] {data}")
 
-                                    msg_type_raw   = (data.get("Type") or "").strip()
-                                    msg_type_lower = msg_type_raw.lower()
+                                    msg_type_raw = str(data.get("Type") or data.get("type") or "").strip()
+                                    msg_type_lower = msg_type_raw.casefold()
+                                    player, action = _extract_quickchat_event(data)
 
-                                    # ── Quick-chat detection ──────────────────────────────
-                                    # RCE may send quick-chats as "QuickChat", "quick_chat",
-                                    # OR as plain "Chat" type — we handle all three cases.
-                                    is_quickchat_type = msg_type_lower in ("quickchat", "quick_chat")
-                                    msg_raw = str(data.get("Message", "")).strip()
-                                    player  = (
-                                        data.get("Username") or data.get("username") or
-                                        data.get("DisplayName") or data.get("displayName") or ""
-                                    ).strip()
-                                    trigger = msg_raw
-
-                                    # Try to unwrap inner JSON (some RCE builds nest the payload)
-                                    try:
-                                        inner = _json.loads(msg_raw)
-                                        if not player:
-                                            player = (
-                                                inner.get("Username") or inner.get("username") or
-                                                inner.get("DisplayName") or inner.get("displayName") or ""
-                                            ).strip()
-                                        trigger = (
-                                            inner.get("Message") or inner.get("message") or msg_raw
-                                        ).strip()
-                                    except Exception:
-                                        pass
-
-                                    # Chat messages can arrive as a dedicated QuickChat
-                                    # event or as a plain "Chat" event. Do not require
-                                    # the internal d11 ID: some RCE versions send the
-                                    # visible text ("Can I build around here?") instead.
-                                    action = _quickchat_action(trigger)
-                                    if (is_quickchat_type or msg_type_lower == "chat") and action:
-                                        if not player:
-                                            continue
-
+                                    # Do not depend on one exact RCE event type. Some
+                                    # versions label this event Chat, QuickChat, or a
+                                    # custom event name while carrying the same ID.
+                                    if action and player:
                                         if action == "trigger":
                                             cfg = await _run(_get_enabled_cfg_for_server_sync, server_id)
                                             if cfg:
@@ -945,8 +995,6 @@ class ZorpCog(commands.Cog):
                                                     self._handle_trigger(int(cfg["guild_id"]), server_id, player)
                                                 )
                                             else:
-                                                # Avoid silently ignoring a valid request when
-                                                # the server has not been configured/enabled yet.
                                                 srv = await get_server_by_id(server_id)
                                                 if srv:
                                                     await _say(
@@ -993,8 +1041,8 @@ class ZorpCog(commands.Cog):
                                         asyncio.create_task(
                                             self._handle_zone_event(server_id, data, entering=False)
                                         )
-                                except Exception:
-                                    pass
+                                except Exception as event_exc:
+                                    print(f"[Zorp] RCON event handling error on {server_id}: {event_exc}")
                     except asyncio.CancelledError:
                         return
                     except Exception:
@@ -1556,7 +1604,8 @@ class ZorpCog(commands.Cog):
         msg_raw   = str(data.get("Message", ""))
         player    = (
             data.get("Username") or data.get("username") or
-            data.get("PlayerName") or data.get("playerName") or ""
+            data.get("PlayerName") or data.get("playerName") or
+            data.get("Player") or data.get("player") or ""
         ).strip()
         zone_name = (
             data.get("ZoneName") or data.get("zoneName") or
